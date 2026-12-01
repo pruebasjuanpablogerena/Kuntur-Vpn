@@ -1,0 +1,2 @@
+Aquí la compilación automática (GitHub Actions) coloca OpenVPN.msi, el instalador oficial firmado de OpenVPN,
+para que Kuntur lo instale desde dentro la primera vez. Si falta, Kuntur te lleva a openvpn.net.
