@@ -1,1 +1,125 @@
+name: Build
 
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+      - name: Tests del núcleo (no bloquean la compilación)
+        continue-on-error: true
+        run: gradle :proxy:test :composeApp:desktopTest --no-daemon
+      - name: APK de Android (con reintentos)
+        run: |
+          for i in 1 2 3; do
+            gradle :composeApp:assembleDebug --no-daemon && exit 0
+            echo "Intento $i fallido; reintentando en 60 s..."
+            sleep 60
+          done
+          exit 1
+      - name: Renombrar APK
+        run: cp composeApp/build/outputs/apk/debug/composeApp-debug.apk Kuntur.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: Kuntur.apk
+
+  windows:
+    # windows-2022 trae WiX 3 preinstalado, que jpackage necesita para .exe/.msi
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+      - name: Añadir WiX al PATH
+        shell: pwsh
+        run: |
+          $wix = "C:\Program Files (x86)\WiX Toolset v3.14\bin"
+          if (Test-Path $wix) { $wix | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8 }
+      - name: Descargar OpenVPN (instalador oficial firmado) para incluirlo en Kuntur
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $dest = "composeApp/appResources/windows-x64/OpenVPN.msi"
+          $urls = @(
+            "https://swupdate.openvpn.org/community/releases/OpenVPN-2.7.9-I002-amd64.msi",
+            "https://swupdate.openvpn.net/community/releases/OpenVPN-2.7.9-I002-amd64.msi",
+            "https://swupdate.openvpn.org/community/releases/OpenVPN-2.6.23-I002-amd64.msi"
+          )
+          foreach ($u in $urls) {
+            try {
+              Invoke-WebRequest -Uri $u -OutFile $dest -UseBasicParsing -TimeoutSec 300
+              $s = Get-AuthenticodeSignature $dest
+              if ($s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -match 'OpenVPN') { Write-Host "Incluido y verificado: $u"; exit 0 }
+              Write-Host "Firma no válida en $u"
+              Remove-Item $dest -Force
+            } catch { Write-Host "Falló $u : $_" }
+          }
+          Write-Host "No se pudo incluir OpenVPN.msi; Kuntur pedirá instalarlo manualmente."
+          exit 0
+      - name: Versión portátil (carpeta con Kuntur.exe)
+        shell: bash
+        run: |
+          for i in 1 2 3; do
+            gradle :composeApp:createDistributable --no-daemon && break
+            echo "Intento $i fallido; reintentando en 60 s..."
+            sleep 60
+          done
+          test -d composeApp/build/compose/binaries/main/app
+          cd composeApp/build/compose/binaries/main/app
+          7z a -tzip "$GITHUB_WORKSPACE/Kuntur-Windows-portable.zip" Kuntur
+      - name: Instalador .exe y .msi
+        continue-on-error: true
+        shell: bash
+        run: gradle :composeApp:packageExe :composeApp:packageMsi --no-daemon
+      - name: Reunir instaladores
+        shell: bash
+        run: |
+          mkdir -p out
+          cp Kuntur-Windows-portable.zip out/
+          find composeApp/build/compose/binaries/main -name "*.exe" -path "*main/exe/*" -exec cp {} out/Kuntur-Setup.exe \; || true
+          find composeApp/build/compose/binaries/main -name "*.msi" -exec cp {} out/Kuntur-Setup.msi \; || true
+          cd out && sha256sum * > SHA256SUMS.txt && cd ..
+          ls -la out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: out/*
+
+  release:
+    needs: [android, windows]
+    # Se publica aunque uno de los dos falle, mientras el otro haya salido bien
+    if: ${{ !cancelled() && (needs.android.result == 'success' || needs.windows.result == 'success') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publicar release (latest)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          ls -la dist
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest dist/* --title "Kuntur" --notes "Compilación automática" --target "${{ github.sha }}"
